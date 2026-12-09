@@ -40,7 +40,9 @@ except ImportError:
 # ============================================================
 TOKEN = (os.getenv("DISCORD_TOKEN") or os.getenv("BOT_TOKEN") or "").strip()
 DATA_FILE = "data.json"
+RR_DATA_FILE = "reactionrole.json"
 BLUE = discord.Color.from_rgb(52, 152, 255)
+MAX_ROLES = 20
 
 DEFAULTS = {
     "admins": [],          # รายชื่อ ID คนที่บอทจะไม่ลงโทษ
@@ -56,11 +58,7 @@ DEFAULTS = {
     },
     "linkblock": {"invite": False, "all": False},
     "tempbans": {},        # เก็บรายชื่อคนที่โดนแบนแบบมีเวลา
-    "panels": {},          # เก็บข้อมูลกล่องอิโมจิรับยศ
 }
-
-# เก็บค่าที่แอดมินพิมพ์/เลือกค้างไว้ในหน้าประกาศ (แยกตาม เซิร์ฟเวอร์ + คนใช้)
-ANNOUNCE_DRAFTS: dict[tuple[int, int], dict] = {}
 
 
 # ============================================================
@@ -133,6 +131,7 @@ intents.reactions = True
 
 class Bot(commands.Bot):
     async def setup_hook(self):
+        await self.add_cog(ReactionRole(self))
         await self.tree.sync()
         tempban_loop.start()
 
@@ -689,9 +688,40 @@ async def _before_tempban():
 
 
 # ============================================================
-#  8) ระบบกดอิโมจิรับยศ (สร้าง / เพิ่มยศ / ลบยศ / ลบทั้งกล่องรับยศ)
+#  8) ระบบกดอิโมจิรับยศ (/กดอิโมจิรับยศ สร้าง / เพิ่ม / ลบ / เปลี่ยนรูป)
 # ============================================================
+try:
+    with open(RR_DATA_FILE, "r", encoding="utf-8") as _f:
+        RR_DB = json.load(_f)
+except Exception:
+    RR_DB = {}
+
+
+def save_rr_db():
+    tmp = RR_DATA_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(RR_DB, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, RR_DATA_FILE)
+
+
+def rr_panels_of(guild_id: int) -> dict:
+    return RR_DB.setdefault(str(guild_id), {})
+
+
+def rr_find_panel(guild_id: int, key: str):
+    """หาหัวข้อจากไอดีข้อความ หรือ ชื่อหัวข้อ -> (message_id, panel) หรือ (None, None)"""
+    d = rr_panels_of(guild_id)
+    key = (key or "").strip()
+    if key in d:
+        return key, d[key]
+    for mid, p in d.items():
+        if p["title"].strip().lower() == key.lower():
+            return mid, p
+    return None, None
+
+
 def ekey(e) -> str:
+    """ทำให้อิโมจิเทียบกันได้ (ทั้งอิโมจิปกติ และอิโมจิของเซิร์ฟเวอร์)"""
     if isinstance(e, (discord.PartialEmoji, discord.Emoji)):
         return str(e.id) if e.id else (e.name or "").replace("\ufe0f", "")
     s = str(e).strip()
@@ -700,58 +730,34 @@ def ekey(e) -> str:
     return s.replace("\ufe0f", "")
 
 
-def panel_embed(p: dict) -> discord.Embed:
+def rr_build_embed(p: dict) -> discord.Embed:
     lines = []
     for r in p["roles"]:
-        line = f"{r['emoji']}  <@&{r['role_id']}>"
+        line = f"{r['emoji']}  ➜  <@&{r['role_id']}>"
         if r.get("detail"):
             line += f"  —  {r['detail']}"
         lines.append(line)
     emb = discord.Embed(
         title=p["title"],
-        description="\n\n".join(lines) or "*ยังไม่มียศในหัวข้อนี้*",
+        description="\n\n".join(lines) if lines else "*ยังไม่มียศในหัวข้อนี้*",
         color=BLUE,
     )
+    if p.get("image_name"):
+        emb.set_image(url=f"attachment://{p['image_name']}")
     emb.set_footer(text="กดอิโมจิด้านล่างเพื่อรับยศ • กดซ้ำเพื่อเอาออก")
     return emb
-
-
-async def panel_autocomplete(interaction: discord.Interaction, current: str):
-    panels = gdata(interaction.guild_id)["panels"]
-    out = []
-    for mid, p in panels.items():
-        ch = interaction.guild.get_channel(int(p["channel_id"]))
-        ch_name = f"#{ch.name}" if ch else "ไม่พบห้อง"
-        label = f"{p['title']} ({ch_name} | #{mid[-4:]})"
-        if current.lower() in label.lower():
-            out.append(app_commands.Choice(name=label[:100], value=mid))
-    return out[:25]
-
-
-async def panel_role_autocomplete(interaction: discord.Interaction, current: str):
-    mid = interaction.namespace.panel
-    p = gdata(interaction.guild_id)["panels"].get(str(mid))
-    if not p:
-        return []
-    out = []
-    for r in p["roles"]:
-        role = interaction.guild.get_role(int(r["role_id"]))
-        name = f"{r['emoji']} {role.name if role else r['role_id']}"
-        if current.lower() in name.lower():
-            out.append(app_commands.Choice(name=name[:100], value=str(r["role_id"])))
-    return out[:25]
 
 
 def role_problem(guild: discord.Guild, role: discord.Role) -> Optional[str]:
     if role.is_default() or role.managed:
         return "❌ ใช้ยศนี้ไม่ได้ (ยศ @everyone หรือยศของบอท/ระบบ)"
     if role >= guild.me.top_role:
-        return "❌ ยศนี้สูงกว่าหรือเท่ากับยศบอท ย้ายยศบอทขึ้นไปให้สูงกว่าก่อน"
+        return "❌ ยศนี้สูงกว่าหรือเท่ากับยศของบอท ย้ายยศบอทขึ้นไปให้สูงกว่าก่อน"
     return None
 
 
-async def get_panel_message(guild: discord.Guild, p: dict) -> Optional[discord.Message]:
-    ch = guild.get_channel(int(p["channel_id"]))
+async def rr_fetch_panel_message(guild: discord.Guild, p: dict) -> Optional[discord.Message]:
+    ch = guild.get_channel_or_thread(int(p["channel_id"]))
     if ch is None:
         return None
     try:
@@ -760,367 +766,420 @@ async def get_panel_message(guild: discord.Guild, p: dict) -> Optional[discord.M
         return None
 
 
-@tree.command(name="createpanel", description="สร้างกล่องกดอิโมจิรับยศ")
-@admin_only
-@app_commands.describe(
-    title="ชื่อหัวข้อกล่องรับยศ",
-    emoji="อิโมจิสำหรับกดรับยศ",
-    role="ยศที่จะแจกเมื่อกด",
-    detail="คำอธิบายสั้น ๆ ของยศ (ใส่หรือไม่ใส่ก็ได้)",
-    channel="ห้องที่จะส่งกล่องรับยศ (ไม่ใส่ = ห้องปัจจุบัน)",
-)
-async def createpanel(
-    interaction: discord.Interaction,
-    title: app_commands.Range[str, 1, 200],
-    emoji: str,
-    role: discord.Role,
-    detail: Optional[app_commands.Range[str, 1, 200]] = None,
-    channel: Optional[discord.TextChannel] = None,
-):
-    prob = role_problem(interaction.guild, role)
-    if prob:
-        return await interaction.response.send_message(prob, ephemeral=True)
-    channel = channel or interaction.channel
-    await interaction.response.defer(ephemeral=True)
-    p = {
-        "title": title,
-        "channel_id": channel.id,
-        "message_id": 0,
-        "roles": [{"emoji": emoji.strip(), "role_id": role.id, "detail": detail or ""}],
-    }
-    try:
-        msg = await channel.send(embed=panel_embed(p))
-    except discord.Forbidden:
-        return await interaction.followup.send("❌ บอทส่งข้อความในห้องนั้นไม่ได้", ephemeral=True)
-    try:
-        await msg.add_reaction(emoji.strip())
-    except discord.HTTPException:
-        await msg.delete()
-        return await interaction.followup.send(
-            "❌ ใช้อิโมจินี้ไม่ได้ (ถ้าเป็นอิโมจิเซิร์ฟเวอร์ ต้องเป็นอิโมจิที่บอทเข้าถึงได้)", ephemeral=True
-        )
-    p["message_id"] = msg.id
-    gdata(interaction.guild_id)["panels"][str(msg.id)] = p
-    save_data()
-    await interaction.followup.send(f"✅ สร้างกล่องรับยศ **{title}** แล้วที่ {channel.mention}", ephemeral=True)
+def rr_new_image_name(att: discord.Attachment) -> str:
+    ext = os.path.splitext(att.filename)[1].lower() or ".png"
+    return f"panel_{int(time.time())}{ext}"
 
 
-@tree.command(name="addrole", description="เพิ่มยศใหม่เข้าไปในกล่องรับยศที่มีอยู่")
-@admin_only
-@app_commands.describe(panel="เลือกกล่องรับยศ", emoji="อิโมจิสำหรับกด", role="ยศที่จะเพิ่ม", detail="คำอธิบายยศ")
-@app_commands.autocomplete(panel=panel_autocomplete)
-async def addrole(
-    interaction: discord.Interaction,
-    panel: str,
-    emoji: str,
-    role: discord.Role,
-    detail: Optional[app_commands.Range[str, 1, 200]] = None,
-):
-    g = gdata(interaction.guild_id)
-    p = g["panels"].get(panel)
+def is_image(att: Optional[discord.Attachment]) -> bool:
+    return att is None or (att.content_type or "").startswith("image/")
+
+
+async def rr_panel_autocomplete(interaction: discord.Interaction, current: str):
+    out = []
+    for mid, p in rr_panels_of(interaction.guild_id).items():
+        label = f"{p['title']} (ID ...{mid[-6:]})"
+        if current.lower() in label.lower() or current in mid:
+            out.append(app_commands.Choice(name=label[:100], value=mid))
+    return out[:25]
+
+
+async def rr_emoji_autocomplete(interaction: discord.Interaction, current: str):
+    key = getattr(interaction.namespace, "หัวข้อ", None)
+    _, p = rr_find_panel(interaction.guild_id, key or "")
     if not p:
-        return await interaction.response.send_message("⚠️ ไม่พบกล่องรับยศนี้", ephemeral=True)
-    prob = role_problem(interaction.guild, role)
-    if prob:
-        return await interaction.response.send_message(prob, ephemeral=True)
-    if len(p["roles"]) >= 20:
-        return await interaction.response.send_message("❌ กล่องหนึ่งใส่ได้สูงสุด 20 ยศ", ephemeral=True)
-    if any(ekey(r["emoji"]) == ekey(emoji) for r in p["roles"]):
-        return await interaction.response.send_message("⚠️ อิโมจินี้ถูกใช้ในกล่องนี้แล้ว", ephemeral=True)
-    if any(int(r["role_id"]) == role.id for r in p["roles"]):
-        return await interaction.response.send_message("⚠️ ยศนี้อยู่ในกล่องนี้แล้ว", ephemeral=True)
-    await interaction.response.defer(ephemeral=True)
-    msg = await get_panel_message(interaction.guild, p)
-    if msg is None:
-        return await interaction.followup.send("❌ หาข้อความของกล่องรับยศไม่เจอ (อาจถูกลบไปแล้ว)", ephemeral=True)
-    try:
-        await msg.add_reaction(emoji.strip())
-    except discord.HTTPException:
-        return await interaction.followup.send("❌ ใช้อิโมจินี้ไม่ได้", ephemeral=True)
-    p["roles"].append({"emoji": emoji.strip(), "role_id": role.id, "detail": detail or ""})
-    save_data()
-    await msg.edit(embed=panel_embed(p))
-    await interaction.followup.send(f"✅ เพิ่ม {role.mention} ลงใน **{p['title']}** แล้ว", ephemeral=True)
+        return []
+    out = []
+    for r in p["roles"]:
+        role = interaction.guild.get_role(int(r["role_id"]))
+        label = f"{r['emoji']}  {role.name if role else r['role_id']}"
+        if current.lower() in label.lower():
+            out.append(app_commands.Choice(name=label[:100], value=r["emoji"][:100]))
+    return out[:25]
 
 
-@tree.command(name="removerole", description="ลบยศบางอันออกจากกล่องรับยศ")
-@admin_only
-@app_commands.describe(panel="เลือกกล่องรับยศ", role="เลือกยศที่จะลบออก")
-@app_commands.autocomplete(panel=panel_autocomplete, role=panel_role_autocomplete)
-async def removerole(interaction: discord.Interaction, panel: str, role: str):
-    g = gdata(interaction.guild_id)
-    p = g["panels"].get(panel)
-    if not p:
-        return await interaction.response.send_message("⚠️ ไม่พบกล่องรับยศนี้", ephemeral=True)
-    entry = next((r for r in p["roles"] if str(r["role_id"]) == role), None)
-    if not entry:
-        return await interaction.response.send_message("⚠️ ไม่พบยศนี้ในกล่องรับยศ", ephemeral=True)
-    await interaction.response.defer(ephemeral=True)
-    p["roles"].remove(entry)
-    save_data()
-    msg = await get_panel_message(interaction.guild, p)
-    if msg:
-        try:
-            await msg.edit(embed=panel_embed(p))
-            await msg.clear_reaction(entry["emoji"])
-        except discord.HTTPException:
-            pass
-    await interaction.followup.send(f"✅ ลบ <@&{entry['role_id']}> ออกจาก **{p['title']}** แล้ว", ephemeral=True)
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+class ReactionRole(commands.GroupCog, group_name="กดอิโมจิรับยศ", group_description="ระบบกดอิโมจิรับยศ"):
+    def __init__(self, bot_instance: commands.Bot):
+        self.bot = bot_instance
 
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if not interaction.user.guild_permissions.administrator:
+            raise app_commands.MissingPermissions(["administrator"])
+        return True
 
-@tree.command(name="deletepanel", description="ลบทิ้งทั้งข้อความกล่องรับยศให้หายไปเลย")
-@admin_only
-@app_commands.describe(panel="เลือกกล่องรับยศที่ต้องการลบทิ้งทั้งหมด")
-@app_commands.autocomplete(panel=panel_autocomplete)
-async def deletepanel(interaction: discord.Interaction, panel: str):
-    g = gdata(interaction.guild_id)
-    p = g["panels"].pop(panel, None)
-    if not p:
-        return await interaction.response.send_message("⚠️ ไม่พบกล่องรับยศนี้", ephemeral=True)
-    save_data()
-    await interaction.response.defer(ephemeral=True)
-    msg = await get_panel_message(interaction.guild, p)
-    if msg:
-        await safe_delete(msg)
-    await interaction.followup.send(f"🗑️ ลบข้อความกล่องรับยศ **{p['title']}** ทิ้งเรียบร้อยแล้ว", ephemeral=True)
-
-
-@bot.event
-async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
-    if payload.guild_id is None or payload.user_id == bot.user.id:
-        return
-    p = gdata(payload.guild_id)["panels"].get(str(payload.message_id))
-    if not p:
-        return
-    k = ekey(payload.emoji)
-    entry = next((r for r in p["roles"] if ekey(r["emoji"]) == k), None)
-    guild = bot.get_guild(payload.guild_id)
-    if not entry or not guild:
-        return
-    member = payload.member or guild.get_member(payload.user_id)
-    role = guild.get_role(int(entry["role_id"]))
-    if member and role and not member.bot:
-        try:
-            await member.add_roles(role, reason="รับยศด้วยอิโมจิ")
-        except discord.HTTPException:
-            pass
-
-
-@bot.event
-async def on_raw_reaction_remove(payload: discord.RawReactionActionEvent):
-    if payload.guild_id is None or payload.user_id == bot.user.id:
-        return
-    p = gdata(payload.guild_id)["panels"].get(str(payload.message_id))
-    if not p:
-        return
-    k = ekey(payload.emoji)
-    entry = next((r for r in p["roles"] if ekey(r["emoji"]) == k), None)
-    guild = bot.get_guild(payload.guild_id)
-    if not entry or not guild:
-        return
-    member = guild.get_member(payload.user_id)
-    role = guild.get_role(int(entry["role_id"]))
-    if member and role:
-        try:
-            await member.remove_roles(role, reason="เอายศออกด้วยอิโมจิ")
-        except discord.HTTPException:
-            pass
-
-
-# ============================================================
-#  9) ระบบส่งประกาศแบบหน้าเดียว (จำค่าเดิมไว้ถ้าเผลอกดออก)
-# ============================================================
-def get_announce_draft(guild_id: int, user_id: int, default_channel_id: int) -> dict:
-    return ANNOUNCE_DRAFTS.setdefault(
-        (guild_id, user_id),
-        {
-            "title": "",
-            "body": "",
-            "channel_id": default_channel_id,
-            "role_id": None,  # None = ไม่แท็ก, "everyone" = @everyone, หรือ int role_id
-        },
+    @app_commands.command(name="สร้าง", description="สร้างระบบกดอิโมจิรับยศ")
+    @app_commands.rename(
+        title="หัวข้อ", emoji="อิโมจิ", role="ยศ", detail="รายละเอียด", image="รูปภาพ"
     )
+    @app_commands.describe(
+        title="โปรดระบุชื่อหัวข้อของระบบกดอิโมจิรับยศนี้",
+        emoji="โปรดระบุอิโมจิที่ต้องการให้กด",
+        role="โปรดระบุยศที่ต้องการให้ (เมื่อกดอิโมจิ)",
+        detail="รายละเอียดของยศนี้ว่าเอาไว้ทำอะไร (ต่อท้ายยศ • ไม่ใส่ก็ได้)",
+        image="รูปที่ต้องการแนบ ใส่ได้รูปเดียวเท่านั้น (ไม่ต้องใส่ก็ได้)",
+    )
+    async def create(
+        self,
+        interaction: discord.Interaction,
+        title: app_commands.Range[str, 1, 200],
+        emoji: str,
+        role: discord.Role,
+        detail: Optional[app_commands.Range[str, 1, 300]] = None,
+        image: Optional[discord.Attachment] = None,
+    ):
+        prob = role_problem(interaction.guild, role)
+        if prob:
+            return await interaction.response.send_message(prob, ephemeral=True)
+        if not is_image(image):
+            return await interaction.response.send_message("❌ ไฟล์ที่แนบต้องเป็นรูปภาพเท่านั้น", ephemeral=True)
+
+        await interaction.response.defer(ephemeral=True)
+        p = {
+            "title": title,
+            "channel_id": interaction.channel_id,
+            "message_id": 0,
+            "image_name": None,
+            "roles": [
+                {
+                    "emoji": emoji.strip(),
+                    "role_id": role.id,
+                    "detail": (detail or "").replace("\\n", " ").strip(),
+                }
+            ],
+        }
+        kwargs = {}
+        if image:
+            p["image_name"] = rr_new_image_name(image)
+            kwargs["file"] = await image.to_file(filename=p["image_name"])
+        try:
+            msg = await interaction.channel.send(embed=rr_build_embed(p), **kwargs)
+        except discord.Forbidden:
+            return await interaction.followup.send("❌ บอทส่งข้อความ/แนบไฟล์ในห้องนี้ไม่ได้", ephemeral=True)
+        try:
+            await msg.add_reaction(emoji.strip())
+        except discord.HTTPException:
+            await msg.delete()
+            return await interaction.followup.send(
+                "❌ ใช้อิโมจินี้ไม่ได้ (ถ้าเป็นอิโมจิเซิร์ฟเวอร์ บอทต้องอยู่ในเซิร์ฟเวอร์นั้นด้วย)", ephemeral=True
+            )
+        p["message_id"] = msg.id
+        rr_panels_of(interaction.guild_id)[str(msg.id)] = p
+        save_rr_db()
+        await interaction.followup.send(
+            f"✅ สร้างระบบกดอิโมจิรับยศ **{title}** แล้ว\n"
+            f"ไอดีข้อความ: `{msg.id}`\nใช้ `/กดอิโมจิรับยศ เพิ่ม` เพื่อเพิ่มยศอื่นๆ ได้เลย",
+            ephemeral=True,
+        )
+
+    @app_commands.command(name="เพิ่ม", description="เพิ่มยศเข้าระบบกดอิโมจิรับยศ (ใช้ซ้ำเพื่อเพิ่มหลายยศ)")
+    @app_commands.rename(title="หัวข้อ", emoji="อิโมจิ", role="ยศ", detail="รายละเอียด")
+    @app_commands.describe(
+        title="โปรดระบุชื่อหัวข้อของระบบกดอิโมจิรับยศนี้",
+        emoji="โปรดระบุอิโมจิที่ต้องการให้กด",
+        role="โปรดระบุยศที่ต้องการให้ (เมื่อกดอิโมจิ)",
+        detail="รายละเอียดของยศนี้ว่าเอาไว้ทำอะไร (ต่อท้ายยศ • ไม่ใส่ก็ได้)",
+    )
+    @app_commands.autocomplete(title=rr_panel_autocomplete)
+    async def add(
+        self,
+        interaction: discord.Interaction,
+        title: str,
+        emoji: str,
+        role: discord.Role,
+        detail: Optional[app_commands.Range[str, 1, 300]] = None,
+    ):
+        mid, p = rr_find_panel(interaction.guild_id, title)
+        if not p:
+            return await interaction.response.send_message("⚠️ ไม่พบหัวข้อนี้ (เลือกจากรายการ หรือใส่ไอดีข้อความ)", ephemeral=True)
+        prob = role_problem(interaction.guild, role)
+        if prob:
+            return await interaction.response.send_message(prob, ephemeral=True)
+        if len(p["roles"]) >= MAX_ROLES:
+            return await interaction.response.send_message(f"❌ หัวข้อหนึ่งใส่ได้สูงสุด {MAX_ROLES} ยศ", ephemeral=True)
+        if any(ekey(r["emoji"]) == ekey(emoji) for r in p["roles"]):
+            return await interaction.response.send_message("⚠️ อิโมจินี้ถูกใช้ในหัวข้อนี้แล้ว", ephemeral=True)
+        if any(int(r["role_id"]) == role.id for r in p["roles"]):
+            return await interaction.response.send_message("⚠️ ยศนี้อยู่ในหัวข้อนี้แล้ว", ephemeral=True)
+
+        await interaction.response.defer(ephemeral=True)
+        msg = await rr_fetch_panel_message(interaction.guild, p)
+        if msg is None:
+            return await interaction.followup.send("❌ หาข้อความของหัวข้อนี้ไม่เจอ (อาจถูกลบไปแล้ว)", ephemeral=True)
+        try:
+            await msg.add_reaction(emoji.strip())
+        except discord.HTTPException:
+            return await interaction.followup.send("❌ ใช้อิโมจินี้ไม่ได้", ephemeral=True)
+        p["roles"].append(
+            {
+                "emoji": emoji.strip(),
+                "role_id": role.id,
+                "detail": (detail or "").replace("\\n", " ").strip(),
+            }
+        )
+        save_rr_db()
+        await msg.edit(embed=rr_build_embed(p))
+        await interaction.followup.send(
+            f"✅ เพิ่ม {emoji.strip()} ➜ {role.mention} ลงในหัวข้อ **{p['title']}** แล้ว "
+            f"({len(p['roles'])}/{MAX_ROLES})",
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+    @app_commands.command(name="ลบ", description="ลบยศ (อิโมจิ) ออกจากระบบกดอิโมจิรับยศ")
+    @app_commands.rename(title="หัวข้อ", emoji="อิโมจิ")
+    @app_commands.describe(
+        title="โปรดระบุชื่อหัวข้อ หรือไอดีข้อความของระบบกดอิโมจิรับยศนี้",
+        emoji="โปรดระบุอิโมจิที่ต้องการลบออก",
+    )
+    @app_commands.autocomplete(title=rr_panel_autocomplete, emoji=rr_emoji_autocomplete)
+    async def remove(self, interaction: discord.Interaction, title: str, emoji: str):
+        mid, p = rr_find_panel(interaction.guild_id, title)
+        if not p:
+            return await interaction.response.send_message("⚠️ ไม่พบหัวข้อนี้ (ใส่ชื่อหัวข้อ หรือไอดีข้อความให้ถูกต้อง)", ephemeral=True)
+        entry = next((r for r in p["roles"] if ekey(r["emoji"]) == ekey(emoji)), None)
+        if not entry:
+            return await interaction.response.send_message("⚠️ ไม่พบอิโมจินี้ในหัวข้อ", ephemeral=True)
+
+        await interaction.response.defer(ephemeral=True)
+        p["roles"].remove(entry)
+        save_rr_db()
+        msg = await rr_fetch_panel_message(interaction.guild, p)
+        if msg:
+            try:
+                await msg.edit(embed=rr_build_embed(p))
+                await msg.clear_reaction(entry["emoji"])
+            except discord.HTTPException:
+                pass
+        await interaction.followup.send(
+            f"✅ ลบ {entry['emoji']} ➜ <@&{entry['role_id']}> ออกจากหัวข้อ **{p['title']}** แล้ว",
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+    @app_commands.command(name="เปลี่ยนรูป", description="เปลี่ยนรูปภาพของระบบกดอิโมจิรับยศ")
+    @app_commands.rename(title="หัวข้อ", new_image="รูปภาพใหม่")
+    @app_commands.describe(
+        title="โปรดระบุชื่อหัวข้อ หรือไอดีข้อความของระบบกดอิโมจิรับยศนี้",
+        new_image="รูปภาพใหม่ที่ต้องการ (ใส่ได้รูปเดียว)",
+    )
+    @app_commands.autocomplete(title=rr_panel_autocomplete)
+    async def change_image(self, interaction: discord.Interaction, title: str, new_image: discord.Attachment):
+        mid, p = rr_find_panel(interaction.guild_id, title)
+        if not p:
+            return await interaction.response.send_message("⚠️ ไม่พบหัวข้อนี้", ephemeral=True)
+        if not is_image(new_image):
+            return await interaction.response.send_message("❌ ไฟล์ที่แนบต้องเป็นรูปภาพเท่านั้น", ephemeral=True)
+
+        await interaction.response.defer(ephemeral=True)
+        msg = await rr_fetch_panel_message(interaction.guild, p)
+        if msg is None:
+            return await interaction.followup.send("❌ หาข้อความของหัวข้อนี้ไม่เจอ (อาจถูกลบไปแล้ว)", ephemeral=True)
+        name = rr_new_image_name(new_image)
+        file = await new_image.to_file(filename=name)
+        old = p.get("image_name")
+        p["image_name"] = name
+        try:
+            await msg.edit(embed=rr_build_embed(p), attachments=[file])
+        except discord.HTTPException:
+            p["image_name"] = old
+            return await interaction.followup.send("❌ เปลี่ยนรูปไม่สำเร็จ", ephemeral=True)
+        save_rr_db()
+        await interaction.followup.send(f"✅ เปลี่ยนรูปของหัวข้อ **{p['title']}** แล้ว", ephemeral=True)
+
+    def _lookup(self, guild_id, message_id, emoji):
+        p = rr_panels_of(guild_id).get(str(message_id))
+        if not p:
+            return None
+        k = ekey(emoji)
+        entry = next((r for r in p["roles"] if ekey(r["emoji"]) == k), None)
+        guild = self.bot.get_guild(guild_id)
+        if not entry or not guild:
+            return None
+        return guild, guild.get_role(int(entry["role_id"]))
+
+    @commands.Cog.listener()
+    async def on_raw_reaction_add(self, payload: discord.RawReactionActionEvent):
+        if payload.guild_id is None or payload.user_id == self.bot.user.id:
+            return
+        found = self._lookup(payload.guild_id, payload.message_id, payload.emoji)
+        if not found:
+            return
+        guild, role = found
+        member = payload.member or guild.get_member(payload.user_id)
+        if member and role and not member.bot:
+            try:
+                await member.add_roles(role, reason="รับยศด้วยอิโมจิ")
+            except discord.HTTPException:
+                pass
+
+    @commands.Cog.listener()
+    async def on_raw_reaction_remove(self, payload: discord.RawReactionActionEvent):
+        if payload.guild_id is None or payload.user_id == self.bot.user.id:
+            return
+        found = self._lookup(payload.guild_id, payload.message_id, payload.emoji)
+        if not found:
+            return
+        guild, role = found
+        member = guild.get_member(payload.user_id)
+        if member and role:
+            try:
+                await member.remove_roles(role, reason="เอายศออกด้วยอิโมจิ")
+            except discord.HTTPException:
+                pass
+
+    @commands.Cog.listener()
+    async def on_raw_message_delete(self, payload: discord.RawMessageDeleteEvent):
+        if payload.guild_id is None:
+            return
+        if rr_panels_of(payload.guild_id).pop(str(payload.message_id), None) is not None:
+            save_rr_db()
 
 
-def build_announce_embed(draft: dict, author: discord.abc.User) -> discord.Embed:
-    raw_title = draft["title"].strip() or "ยังไม่ได้ใส่หัวข้อประกาศ"
-    raw_body = draft["body"].strip() or "*ยังไม่ได้ใส่ข้อความประกาศ*"
-    # ทำให้หัวข้อประกาศในเนื้อหาเป็นตัวใหญ่ (# ) และแสดงบนหัวกรอบด้วย
-    big_heading = f"# {raw_title}\n\n" if draft["title"].strip() else ""
+# ============================================================
+#  9) ระบบประกาศ  (/announce)
+# ============================================================
+def build_announce_embed(user: discord.abc.User, title: str, message: str) -> discord.Embed:
+    body = message.replace("\\n", "\n")  # พิมพ์ \n เพื่อขึ้นบรรทัดใหม่ (ขนาดตัวอักษรปกติ)
     emb = discord.Embed(
-        title=f"📢 {raw_title}",
-        description=(big_heading + raw_body)[:4096],
+        title=f"📢 {title}",
+        description=body[:4096],
         color=BLUE,
         timestamp=datetime.now(timezone.utc),
     )
-    emb.set_footer(text=f"ประกาศโดย {author.display_name}")
+    avatar_url = getattr(getattr(user, "display_avatar", None), "url", None)
+    if avatar_url:
+        emb.set_footer(text=f"ประกาศโดย {user.display_name}", icon_url=avatar_url)
+    else:
+        emb.set_footer(text=f"ประกาศโดย {user.display_name}")
     return emb
 
 
-def build_announce_status_text(guild: discord.Guild, draft: dict) -> str:
-    ch = guild.get_channel(int(draft["channel_id"])) if draft.get("channel_id") else None
-    ch_text = ch.mention if ch else "⚠️ ยังไม่ได้เลือกห้อง"
-    rid = draft.get("role_id")
-    if rid == "everyone":
-        role_text = "@everyone"
-    elif rid:
-        r = guild.get_role(int(rid))
-        role_text = r.mention if r else "ไม่พบยศ"
-    else:
-        role_text = "ไม่แท็กใคร"
-    return (
-        "📝 **แผงสร้างประกาศ (จำข้อความและตัวเลือกให้อัตโนมัติแม้เผลอกดปิด)**\n"
-        f"• **ห้องที่จะส่ง:** {ch_text}\n"
-        f"• **ยศที่แท็ก:** {role_text}\n"
-        "เลือกห้อง เลือกยศ และกดปุ่ม **พิมพ์หัวข้อและข้อความ** ด้านล่างได้เลย"
-    )
+def build_mention(role: Optional[discord.Role]) -> Optional[str]:
+    if not role:
+        return None
+    return "@everyone" if role.is_default() else role.mention
 
 
-class AnnounceTextModal(discord.ui.Modal, title="📢 พิมพ์หัวข้อและข้อความประกาศ"):
-    ann_title = discord.ui.TextInput(
-        label="หัวข้อประกาศ (จะแสดงเป็นตัวใหญ่)",
-        max_length=200,
-        placeholder="เช่น ประกาศสำคัญจากเซิร์ฟเวอร์",
-        required=True,
-    )
-    ann_body = discord.ui.TextInput(
-        label="ข้อความประกาศ (ขึ้นบรรทัดใหม่ได้)",
-        style=discord.TextStyle.paragraph,
-        max_length=3500,
-        placeholder="พิมพ์รายละเอียดประกาศที่นี่...",
-        required=True,
-    )
-
-    def __init__(self, draft: dict, view: "AnnounceBuilderView"):
-        super().__init__()
-        self.draft = draft
-        self.parent_view = view
-        # ดึงข้อความเก่าที่เคยพิมพ์ค้างไว้กลับมาใส่ให้อัตโนมัติ
-        self.ann_title.default = draft.get("title", "")
-        self.ann_body.default = draft.get("body", "")
-
-    async def on_submit(self, interaction: discord.Interaction):
-        self.draft["title"] = str(self.ann_title).strip()
-        self.draft["body"] = str(self.ann_body)
-        emb = build_announce_embed(self.draft, interaction.user)
-        status = build_announce_status_text(interaction.guild, self.draft)
-        await interaction.response.edit_message(content=status, embed=emb, view=self.parent_view)
+async def deliver_announce(
+    channel: discord.abc.Messageable,
+    content: Optional[str],
+    embed: discord.Embed,
+    image: Optional[discord.Attachment],
+):
+    kwargs = {
+        "content": content,
+        "embed": embed,
+        "allowed_mentions": discord.AllowedMentions(everyone=True, roles=True),
+    }
+    if image:
+        f = await image.to_file()
+        embed.set_image(url=f"attachment://{f.filename}")
+        kwargs["file"] = f
+    return await channel.send(**kwargs)
 
 
-class AnnounceChannelSelect(discord.ui.ChannelSelect):
-    def __init__(self, draft: dict):
-        super().__init__(
-            placeholder="1. เลือกห้องที่จะส่งประกาศ...",
-            channel_types=[discord.ChannelType.text, discord.ChannelType.news],
-            min_values=1,
-            max_values=1,
-            row=0,
-        )
-        self.draft = draft
-
-    async def callback(self, interaction: discord.Interaction):
-        selected = self.values[0]
-        self.draft["channel_id"] = selected.id
-        emb = build_announce_embed(self.draft, interaction.user)
-        status = build_announce_status_text(interaction.guild, self.draft)
-        await interaction.response.edit_message(content=status, embed=emb, view=self.view)
-
-
-class AnnounceRoleSelect(discord.ui.RoleSelect):
-    def __init__(self, draft: dict):
-        super().__init__(
-            placeholder="2. เลือกยศที่ต้องการแท็ก (ข้ามได้ถ้าไม่แท็ก)...",
-            min_values=0,
-            max_values=1,
-            row=1,
-        )
-        self.draft = draft
-
-    async def callback(self, interaction: discord.Interaction):
-        if self.values:
-            role = self.values[0]
-            self.draft["role_id"] = "everyone" if role.is_default() else role.id
-        else:
-            self.draft["role_id"] = None
-        emb = build_announce_embed(self.draft, interaction.user)
-        status = build_announce_status_text(interaction.guild, self.draft)
-        await interaction.response.edit_message(content=status, embed=emb, view=self.view)
-
-
-class AnnounceBuilderView(discord.ui.View):
-    def __init__(self, author_id: int, draft: dict):
-        super().__init__(timeout=900)
+class ConfirmAnnounce(discord.ui.View):
+    def __init__(
+        self,
+        author_id: int,
+        channel: discord.abc.Messageable,
+        content: Optional[str],
+        title: str,
+        message: str,
+        image: Optional[discord.Attachment],
+    ):
+        super().__init__(timeout=300)
         self.author_id = author_id
-        self.draft = draft
-        self.add_item(AnnounceChannelSelect(draft))
-        self.add_item(AnnounceRoleSelect(draft))
+        self.channel = channel
+        self.content = content
+        self.title = title
+        self.message = message
+        self.image = image
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id != self.author_id:
-            await interaction.response.send_message("❌ แผงนี้ไม่ใช่ของคุณ", ephemeral=True)
+            await interaction.response.send_message("❌ ปุ่มนี้ไม่ใช่ของคุณ", ephemeral=True)
             return False
         return True
 
-    @discord.ui.button(label="พิมพ์หัวข้อและข้อความ", emoji="✏️", style=discord.ButtonStyle.primary, row=2)
-    async def edit_text(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.send_modal(AnnounceTextModal(self.draft, self))
-
-    @discord.ui.button(label="ส่งประกาศ", emoji="📢", style=discord.ButtonStyle.success, row=2)
-    async def send_announce(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not self.draft.get("title", "").strip() or not self.draft.get("body", "").strip():
-            return await interaction.response.send_message(
-                "⚠️ กรุณากดปุ่ม **พิมพ์หัวข้อและข้อความ** ให้ครบก่อนส่งประกาศ", ephemeral=True
-            )
-        ch = interaction.guild.get_channel(int(self.draft["channel_id"])) if self.draft.get("channel_id") else None
-        if not isinstance(ch, (discord.TextChannel, discord.Thread)):
-            return await interaction.response.send_message("⚠️ ไม่พบห้องที่เลือก กรุณาเลือกห้องใหม่", ephemeral=True)
-
-        rid = self.draft.get("role_id")
-        mention_text = None
-        if rid == "everyone":
-            mention_text = "@everyone"
-        elif rid:
-            r = interaction.guild.get_role(int(rid))
-            if r:
-                mention_text = r.mention
-
-        emb = build_announce_embed(self.draft, interaction.user)
+    @discord.ui.button(label="ส่งประกาศ", emoji="📢", style=discord.ButtonStyle.success)
+    async def send(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer()
+        emb = build_announce_embed(interaction.user, self.title, self.message)
         try:
-            await ch.send(
-                content=mention_text,
-                embed=emb,
-                allowed_mentions=discord.AllowedMentions(roles=True, everyone=True),
-            )
+            await deliver_announce(self.channel, self.content, emb, self.image)
         except discord.Forbidden:
-            return await interaction.response.send_message("❌ บอทไม่มีสิทธิ์ส่งข้อความในห้องนั้น", ephemeral=True)
-
-        # ส่งสำเร็จแล้วจึงล้างร่างประกาศทิ้ง
-        ANNOUNCE_DRAFTS.pop((interaction.guild_id, interaction.user.id), None)
+            return await interaction.edit_original_response(
+                content="❌ บอทไม่มีสิทธิ์ส่งข้อความในห้องนั้น", embed=None, view=None, attachments=[]
+            )
         self.stop()
-        await interaction.response.edit_message(
-            content=f"✅ ส่งประกาศไปที่ {ch.mention} เรียบร้อยแล้ว!",
-            embed=None,
-            view=None,
+        ch_label = getattr(self.channel, "mention", "ห้องที่เลือก")
+        await interaction.edit_original_response(
+            content=f"✅ ส่งประกาศไปที่ {ch_label} แล้ว", embed=None, view=None, attachments=[]
         )
 
-    @discord.ui.button(label="ล้างข้อความเริ่มใหม่", emoji="🗑️", style=discord.ButtonStyle.secondary, row=2)
-    async def clear_draft(self, interaction: discord.Interaction, button: discord.ui.Button):
-        self.draft["title"] = ""
-        self.draft["body"] = ""
-        self.draft["role_id"] = None
-        emb = build_announce_embed(self.draft, interaction.user)
-        status = build_announce_status_text(interaction.guild, self.draft)
-        await interaction.response.edit_message(content=status, embed=emb, view=self)
+    @discord.ui.button(label="ยกเลิก", emoji="✖️", style=discord.ButtonStyle.danger)
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.stop()
+        await interaction.response.edit_message(
+            content="🚫 ยกเลิกประกาศแล้ว", embed=None, view=None, attachments=[]
+        )
 
 
-@tree.command(name="announce", description="สร้างประกาศในหน้าเดียว (เลือกห้อง เลือกยศ พิมพ์หัวข้อตัวใหญ่ และจำข้อความเดิม)")
+@tree.command(name="announce", description="ส่งประกาศ เลือกยศ แนบรูปได้ และดูตัวอย่างก่อนส่งเสมอ")
 @admin_only
-async def announce(interaction: discord.Interaction):
-    draft = get_announce_draft(interaction.guild_id, interaction.user.id, interaction.channel_id)
-    emb = build_announce_embed(draft, interaction.user)
-    status = build_announce_status_text(interaction.guild, draft)
-    view = AnnounceBuilderView(interaction.user.id, draft)
-    await interaction.response.send_message(content=status, embed=emb, view=view, ephemeral=True)
+@app_commands.describe(
+    title="หัวข้อประกาศ (แสดงตัวใหญ่ด้านบน • ไม่ใส่ = ประกาศ)",
+    message="รายละเอียดข้อความประกาศ (ขนาดปกติ • พิมพ์ \\n เพื่อขึ้นบรรทัดใหม่)",
+    role="เลือกยศในเซิร์ฟที่ต้องการแท็ก (ไม่ใส่ก็ได้)",
+    image="รูปที่ต้องการประกาศ ใส่ได้รูปเดียวเท่านั้น (ไม่ต้องใส่ก็ได้)",
+    channel="ห้องที่จะส่งประกาศ (ไม่ใส่ = ห้องนี้)",
+)
+async def announce(
+    interaction: discord.Interaction,
+    message: app_commands.Range[str, 1, 3500],
+    title: Optional[app_commands.Range[str, 1, 200]] = None,
+    role: Optional[discord.Role] = None,
+    image: Optional[discord.Attachment] = None,
+    channel: Optional[discord.TextChannel] = None,
+):
+    if image and not (image.content_type or "").startswith("image/"):
+        return await interaction.response.send_message("❌ ไฟล์ที่แนบต้องเป็นรูปภาพเท่านั้น", ephemeral=True)
+
+    target_channel = channel or interaction.channel
+    if target_channel is None:
+        return await interaction.response.send_message("❌ ไม่พบห้องที่จะส่งประกาศ", ephemeral=True)
+
+    content = build_mention(role)
+    final_title = title or "ประกาศ"
+
+    await interaction.response.defer(ephemeral=True)
+    preview_emb = build_announce_embed(interaction.user, final_title, message)
+    kwargs = {}
+    if image:
+        f = await image.to_file()
+        preview_emb.set_image(url=f"attachment://{f.filename}")
+        kwargs["file"] = f
+
+    view = ConfirmAnnounce(
+        author_id=interaction.user.id,
+        channel=target_channel,
+        content=content,
+        title=final_title,
+        message=message,
+        image=image,
+    )
+    await interaction.followup.send(
+        f"👀 **ตัวอย่างประกาศ** → ส่งไปที่ {target_channel.mention} | แท็ก: {content or 'ไม่แท็กใคร'}\n"
+        "กดปุ่มด้านล่างเพื่อยืนยัน",
+        embed=preview_emb,
+        view=view,
+        ephemeral=True,
+        allowed_mentions=discord.AllowedMentions.none(),
+        **kwargs,
+    )
 
 
 # ============================================================
