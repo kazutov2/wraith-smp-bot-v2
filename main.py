@@ -1,25 +1,12 @@
-# -*- coding: utf-8 -*-
-"""
-บอทดิสคอร์ดดูแลเซิร์ฟเวอร์ (รัน 24 ชม. บนโฮสต์ / GitHub)
-
-ไฟล์ที่ต้องมีใน GitHub:
-1. main.py          (ไฟล์นี้)
-2. requirements.txt (เขียนข้างในว่า: discord.py>=2.3.2)
-
-วิธีตั้งค่าบนเว็บโฮสต์ 24 ชม.:
-- ตั้ง Environment Variable ชื่อ DISCORD_TOKEN แล้วใส่โทเคนบอท (ห้ามใส่โทเคนลงในโค้ดถ้าอัปขึ้น GitHub)
-- ใน Discord Developer Portal -> แท็บ Bot เปิด 2 สวิตช์นี้:
-  1) SERVER MEMBERS INTENT
-  2) MESSAGE CONTENT INTENT
-- ลากยศของบอทในเซิร์ฟเวอร์ให้อยู่สูงกว่ายศที่จะแจก และสูงกว่าคนที่จะลงโทษ
-"""
-
+"""บอทดิสคอร์ดดูแลเซิร์ฟเวอร์"""
+import asyncio
 import copy
 import json
 import os
 import re
 import threading
 import time
+import urllib.request
 from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -58,6 +45,7 @@ DEFAULTS = {
     },
     "linkblock": {"invite": False, "all": False},
     "tempbans": {},        # เก็บรายชื่อคนที่โดนแบนแบบมีเวลา
+    "tiktok_lives": {},    # เก็บช่อง TikTok ที่ให้แจ้งเตือนเวลาไลฟ์
 }
 
 
@@ -134,6 +122,7 @@ class Bot(commands.Bot):
         await self.add_cog(ReactionRole(self))
         await self.tree.sync()
         tempban_loop.start()
+        tiktok_live_loop.start()
 
 
 bot = Bot(command_prefix=commands.when_mentioned, intents=intents)
@@ -1183,7 +1172,230 @@ async def announce(
 
 
 # ============================================================
-#  10) ตัวตรวจข้อความอัตโนมัติ (คำต้องห้าม / ลิงก์ / สแปม)
+#  10) ระบบแจ้งเตือนไลฟ์ TikTok (/tiktok_add /tiktok_remove /tiktok_list)
+# ============================================================
+TIKTOK_USER_RE = re.compile(r"(?:tiktok\.com/@)?([a-zA-Z0-9._]{2,24})")
+
+
+def parse_tiktok_username(raw: str) -> Optional[str]:
+    s = (raw or "").strip().split("?")[0].rstrip("/")
+    if s.endswith("/live"):
+        s = s[:-5]
+    if "tiktok.com/@" in s:
+        part = s.split("tiktok.com/@", 1)[1].split("/")[0]
+        return part.lower() if re.fullmatch(r"[a-zA-Z0-9._]{2,24}", part) else None
+    s = s.lstrip("@")
+    return s.lower() if re.fullmatch(r"[a-zA-Z0-9._]{2,24}", s) else None
+
+
+def _sync_check_tiktok_live(username: str) -> tuple[bool, str, str]:
+    """คืนค่า (กำลังไลฟ์อยู่ไหม, ชื่อหัวข้อไลฟ์, ลิงก์รูปปก/โปรไฟล์)"""
+    url = f"https://www.tiktok.com/@{username}/live"
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            ),
+            "Accept-Language": "th-TH,th;q=0.9,en;q=0.8",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            html = resp.read().decode("utf-8", errors="ignore")
+    except Exception:
+        return False, "", ""
+
+    # เช็กสถานะห้องไลฟ์จากข้อมูลหน้าเว็บ TikTok
+    is_live = False
+    m_status = re.search(r'"status"\s*:\s*(\d+)', html)
+    m_room = re.search(r'"roomId"\s*:\s*"(\d+)"', html)
+    if m_room and m_status and m_status.group(1) == "2":
+        is_live = True
+    elif '"liveRoomUserInfo"' in html and '"status":2' in html.replace(" ", ""):
+        is_live = True
+
+    if not is_live:
+        return False, "", ""
+
+    title = f"@{username} กำลังไลฟ์สดบน TikTok!"
+    m_title = re.search(r'"title"\s*:\s*"([^"\\]*(?:\\.[^"\\]*)*)"', html)
+    if m_title:
+        try:
+            decoded = json.loads(f'"{m_title.group(1)}"').strip()
+            if decoded:
+                title = decoded[:250]
+        except Exception:
+            pass
+
+    thumb = ""
+    m_og = re.search(r'<meta[^>]+property="og:image"[^>]+content="([^"]+)"', html)
+    if m_og:
+        thumb = m_og.group(1).replace("&amp;", "&")
+
+    return True, title, thumb
+
+
+async def tiktok_channel_autocomplete(interaction: discord.Interaction, current: str):
+    items = gdata(interaction.guild_id)["tiktok_lives"]
+    out = []
+    for uname, info in items.items():
+        ch = interaction.guild.get_channel(int(info["channel_id"]))
+        ch_name = f"#{ch.name}" if ch else "ไม่พบห้อง"
+        label = f"@{uname} ({ch_name})"
+        if current.lower() in label.lower():
+            out.append(app_commands.Choice(name=label[:100], value=uname))
+    return out[:25]
+
+
+@tree.command(name="tiktok_add", description="ตั้งค่าช่อง TikTok เพื่อแจ้งเตือนในห้องดิสคอร์ดเวลาไลฟ์สด")
+@admin_only
+@app_commands.describe(
+    tiktok_link="ใส่ลิงก์ช่อง TikTok (เช่น https://www.tiktok.com/@name) หรือพิมพ์ @name",
+    channel="เลือกห้องดิสคอร์ดที่จะให้ส่งแจ้งเตือนเวลาไลฟ์",
+    role="เลือกยศที่ต้องการแท็กเวลาไลฟ์ (ไม่ใส่ = ไม่แท็กใคร)",
+)
+async def tiktok_add(
+    interaction: discord.Interaction,
+    tiktok_link: str,
+    channel: discord.TextChannel,
+    role: Optional[discord.Role] = None,
+):
+    uname = parse_tiktok_username(tiktok_link)
+    if not uname:
+        return await interaction.response.send_message(
+            "❌ รูปแบบลิงก์หรือชื่อช่อง TikTok ไม่ถูกต้อง (ตัวอย่าง: `https://www.tiktok.com/@username` หรือ `@username`)",
+            ephemeral=True,
+        )
+    g = gdata(interaction.guild_id)
+    role_val = None
+    if role:
+        role_val = "everyone" if role.is_default() else role.id
+
+    g["tiktok_lives"][uname] = {
+        "channel_id": channel.id,
+        "role_id": role_val,
+        "is_live": False,
+        "last_notified": 0,
+    }
+    save_data()
+    tag_text = "@everyone" if role_val == "everyone" else (role.mention if role else "ไม่แท็กใคร")
+    await interaction.response.send_message(
+        f"✅ เพิ่มแจ้งเตือนไลฟ์ช่อง **@{uname}** แล้ว\n"
+        f"• ลิงก์ช่อง: https://www.tiktok.com/@{uname}/live\n"
+        f"• ห้องแจ้งเตือน: {channel.mention}\n"
+        f"• ยศที่แท็ก: {tag_text}",
+        ephemeral=True,
+        allowed_mentions=discord.AllowedMentions.none(),
+    )
+
+
+@tree.command(name="tiktok_remove", description="ลบช่อง TikTok ออกจากรายการแจ้งเตือนไลฟ์")
+@admin_only
+@app_commands.describe(channel_name="เลือกช่อง TikTok ที่ต้องการลบออก")
+@app_commands.autocomplete(channel_name=tiktok_channel_autocomplete)
+async def tiktok_remove(interaction: discord.Interaction, channel_name: str):
+    uname = parse_tiktok_username(channel_name) or channel_name.strip().lower()
+    g = gdata(interaction.guild_id)
+    if uname not in g["tiktok_lives"]:
+        return await interaction.response.send_message("⚠️ ไม่พบช่อง TikTok นี้ในรายการแจ้งเตือน", ephemeral=True)
+    g["tiktok_lives"].pop(uname, None)
+    save_data()
+    await interaction.response.send_message(f"🗑️ ลบช่อง **@{uname}** ออกจากรายการแจ้งเตือนไลฟ์แล้ว", ephemeral=True)
+
+
+@tree.command(name="tiktok_list", description="ดูรายชื่อช่อง TikTok ทั้งหมดที่ตั้งแจ้งเตือนไลฟ์ไว้")
+@admin_only
+async def tiktok_list(interaction: discord.Interaction):
+    items = gdata(interaction.guild_id)["tiktok_lives"]
+    if not items:
+        return await interaction.response.send_message("ยังไม่มีช่อง TikTok ที่ตั้งแจ้งเตือนไว้", ephemeral=True)
+    lines = []
+    for uname, info in items.items():
+        ch = interaction.guild.get_channel(int(info["channel_id"]))
+        ch_text = ch.mention if ch else "⚠️ ไม่พบห้อง"
+        rid = info.get("role_id")
+        role_text = "@everyone" if rid == "everyone" else (f"<@&{rid}>" if rid else "ไม่แท็ก")
+        status = "🔴 กำลังไลฟ์" if info.get("is_live") else "⚪ ออฟไลน์"
+        lines.append(f"• **@{uname}** ({status}) → ห้อง {ch_text} | แท็ก: {role_text}")
+    emb = discord.Embed(title="🎵 รายการแจ้งเตือนไลฟ์ TikTok", description="\n".join(lines)[:4096], color=BLUE)
+    await interaction.response.send_message(embed=emb, ephemeral=True)
+
+
+@tasks.loop(seconds=90)
+async def tiktok_live_loop():
+    # รวบรวมรายชื่อช่อง TikTok ไม่ให้เช็กซ้ำถ้าหลายเซิร์ฟใส่ช่องเดียวกัน
+    usernames = set()
+    for g in list(DATA.values()):
+        for uname in (g.get("tiktok_lives") or {}):
+            usernames.add(uname)
+
+    if not usernames:
+        return
+
+    results: dict[str, tuple[bool, str, str]] = {}
+    for uname in usernames:
+        results[uname] = await asyncio.to_thread(_sync_check_tiktok_live, uname)
+        await asyncio.sleep(1.5)
+
+    changed = False
+    now = time.time()
+    for gid, g in list(DATA.items()):
+        guild = bot.get_guild(int(gid))
+        if not guild:
+            continue
+        lives = g.get("tiktok_lives") or {}
+        for uname, info in list(lives.items()):
+            if uname not in results:
+                continue
+            is_live, title, thumb = results[uname]
+            was_live = bool(info.get("is_live", False))
+
+            if is_live and not was_live:
+                # กันแจ้งเตือนซ้ำถี่เกินไป (เว้นอย่างน้อย 15 นาทีต่อรอบไลฟ์)
+                if now - float(info.get("last_notified", 0)) >= 900:
+                    ch = guild.get_channel(int(info["channel_id"]))
+                    if isinstance(ch, discord.TextChannel):
+                        live_url = f"https://www.tiktok.com/@{uname}/live"
+                        rid = info.get("role_id")
+                        mention = "@everyone" if rid == "everyone" else (f"<@&{rid}>" if rid else None)
+                        emb = discord.Embed(
+                            title=f"🔴 {uname} กำลังไลฟ์สดบน TikTok!",
+                            description=f"**{title}**\n\n👉 [คลิกที่นี่เพื่อเข้าดูไลฟ์สด]({live_url})",
+                            url=live_url,
+                            color=discord.Color.from_rgb(255, 0, 80),
+                            timestamp=datetime.now(timezone.utc),
+                        )
+                        if thumb:
+                            emb.set_thumbnail(url=thumb)
+                        emb.set_footer(text="TikTok Live แจ้งเตือนอัตโนมัติ")
+                        try:
+                            await ch.send(
+                                content=mention,
+                                embed=emb,
+                                allowed_mentions=discord.AllowedMentions(everyone=True, roles=True),
+                            )
+                            info["last_notified"] = now
+                        except (discord.Forbidden, discord.HTTPException):
+                            pass
+                info["is_live"] = True
+                changed = True
+            elif not is_live and was_live:
+                info["is_live"] = False
+                changed = True
+
+    if changed:
+        save_data()
+
+
+@tiktok_live_loop.before_loop
+async def _before_tiktok_live():
+    await bot.wait_until_ready()
+
+
+# ============================================================
+#  11) ตัวตรวจข้อความอัตโนมัติ (คำต้องห้าม / ลิงก์ / สแปม)
 # ============================================================
 history = defaultdict(lambda: deque(maxlen=60))
 
@@ -1304,7 +1516,7 @@ async def on_message(message: discord.Message):
 @bot.event
 async def on_ready():
     print(f"✅ บอทออนไลน์แล้ว: {bot.user} (ID: {bot.user.id})")
-    await bot.change_presence(activity=discord.Game(name="ดูแลเซิร์ฟเวอร์ 🛡️"))
+    await bot.change_presence(activity=discord.Game(name="WRAITH SMP 🛡️"))
 
 
 if __name__ == "__main__":
