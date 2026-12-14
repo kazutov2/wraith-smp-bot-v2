@@ -1172,7 +1172,7 @@ async def announce(
 
 
 # ============================================================
-#  10) ระบบแจ้งเตือนไลฟ์ TikTok (/tiktok_add /tiktok_remove /tiktok_list)
+#  10) ระบบแจ้งเตือนไลฟ์ TikTok (/tiktok_add /tiktok_remove /tiktok_list /tiktok_test)
 # ============================================================
 TIKTOK_USER_RE = re.compile(r"(?:tiktok\.com/@)?([a-zA-Z0-9._]{2,24})")
 
@@ -1188,8 +1188,8 @@ def parse_tiktok_username(raw: str) -> Optional[str]:
     return s.lower() if re.fullmatch(r"[a-zA-Z0-9._]{2,24}", s) else None
 
 
-def _sync_check_tiktok_live(username: str) -> tuple[bool, str, str]:
-    """คืนค่า (กำลังไลฟ์อยู่ไหม, ชื่อหัวข้อไลฟ์, ลิงก์รูปปก/โปรไฟล์)"""
+def _sync_check_tiktok_live(username: str) -> tuple[bool, str]:
+    """คืนค่า (กำลังไลฟ์อยู่ไหม, ลิงก์รูปปก/โปรไฟล์)"""
     url = f"https://www.tiktok.com/@{username}/live"
     req = urllib.request.Request(
         url,
@@ -1205,7 +1205,7 @@ def _sync_check_tiktok_live(username: str) -> tuple[bool, str, str]:
         with urllib.request.urlopen(req, timeout=12) as resp:
             html = resp.read().decode("utf-8", errors="ignore")
     except Exception:
-        return False, "", ""
+        return False, ""
 
     # เช็กสถานะห้องไลฟ์จากข้อมูลหน้าเว็บ TikTok
     is_live = False
@@ -1217,24 +1217,29 @@ def _sync_check_tiktok_live(username: str) -> tuple[bool, str, str]:
         is_live = True
 
     if not is_live:
-        return False, "", ""
-
-    title = f"@{username} กำลังไลฟ์สดบน TikTok!"
-    m_title = re.search(r'"title"\s*:\s*"([^"\\]*(?:\\.[^"\\]*)*)"', html)
-    if m_title:
-        try:
-            decoded = json.loads(f'"{m_title.group(1)}"').strip()
-            if decoded:
-                title = decoded[:250]
-        except Exception:
-            pass
+        return False, ""
 
     thumb = ""
     m_og = re.search(r'<meta[^>]+property="og:image"[^>]+content="([^"]+)"', html)
     if m_og:
         thumb = m_og.group(1).replace("&amp;", "&")
 
-    return True, title, thumb
+    return True, thumb
+
+
+def build_tiktok_live_embed(username: str, thumb: str = "", is_test: bool = False) -> discord.Embed:
+    live_url = f"https://www.tiktok.com/@{username}/live"
+    emb = discord.Embed(
+        title=f"🔴 {username} กำลังไลฟ์สดบน TikTok!",
+        description=f"👉 [คลิกที่นี่เพื่อเข้าดูไลฟ์สด]({live_url})",
+        url=live_url,
+        color=discord.Color.from_rgb(255, 0, 80),
+        timestamp=datetime.now(timezone.utc),
+    )
+    if thumb:
+        emb.set_thumbnail(url=thumb)
+    emb.set_footer(text="TikTok Live ทดสอบแจ้งเตือน" if is_test else "TikTok Live แจ้งเตือนอัตโนมัติ")
+    return emb
 
 
 async def tiktok_channel_autocomplete(interaction: discord.Interaction, current: str):
@@ -1323,6 +1328,39 @@ async def tiktok_list(interaction: discord.Interaction):
     await interaction.response.send_message(embed=emb, ephemeral=True)
 
 
+@tree.command(name="tiktok_test", description="กดทดลองส่งข้อความแจ้งเตือนไลฟ์ TikTok เข้าห้องที่ตั้งไว้")
+@admin_only
+@app_commands.describe(channel_name="เลือกช่อง TikTok ที่ต้องการทดลองส่งแจ้งเตือน")
+@app_commands.autocomplete(channel_name=tiktok_channel_autocomplete)
+async def tiktok_test(interaction: discord.Interaction, channel_name: str):
+    uname = parse_tiktok_username(channel_name) or channel_name.strip().lower()
+    items = gdata(interaction.guild_id)["tiktok_lives"]
+    info = items.get(uname)
+    if not info:
+        return await interaction.response.send_message(
+            "⚠️ ไม่พบช่องนี้ (กรุณาเพิ่มด้วย `/tiktok_add` ก่อนทดลอง)",
+            ephemeral=True,
+        )
+    ch = interaction.guild.get_channel(int(info["channel_id"]))
+    if not isinstance(ch, discord.TextChannel):
+        return await interaction.response.send_message("❌ ไม่พบห้องแจ้งเตือนของช่องนี้ (ห้องอาจถูกลบไปแล้ว)", ephemeral=True)
+
+    await interaction.response.defer(ephemeral=True)
+    rid = info.get("role_id")
+    mention = "@everyone" if rid == "everyone" else (f"<@&{rid}>" if rid else None)
+    emb = build_tiktok_live_embed(uname, is_test=True)
+    try:
+        await ch.send(
+            content=mention,
+            embed=emb,
+            allowed_mentions=discord.AllowedMentions(everyone=True, roles=True),
+        )
+    except discord.Forbidden:
+        return await interaction.followup.send(f"❌ บอทไม่มีสิทธิ์ส่งข้อความในห้อง {ch.mention}", ephemeral=True)
+
+    await interaction.followup.send(f"✅ ส่งตัวอย่างแจ้งเตือนไลฟ์ของ **@{uname}** ไปที่ {ch.mention} แล้ว", ephemeral=True)
+
+
 @tasks.loop(seconds=90)
 async def tiktok_live_loop():
     # รวบรวมรายชื่อช่อง TikTok ไม่ให้เช็กซ้ำถ้าหลายเซิร์ฟใส่ช่องเดียวกัน
@@ -1334,7 +1372,7 @@ async def tiktok_live_loop():
     if not usernames:
         return
 
-    results: dict[str, tuple[bool, str, str]] = {}
+    results: dict[str, tuple[bool, str]] = {}
     for uname in usernames:
         results[uname] = await asyncio.to_thread(_sync_check_tiktok_live, uname)
         await asyncio.sleep(1.5)
@@ -1349,7 +1387,7 @@ async def tiktok_live_loop():
         for uname, info in list(lives.items()):
             if uname not in results:
                 continue
-            is_live, title, thumb = results[uname]
+            is_live, thumb = results[uname]
             was_live = bool(info.get("is_live", False))
 
             if is_live and not was_live:
@@ -1357,19 +1395,9 @@ async def tiktok_live_loop():
                 if now - float(info.get("last_notified", 0)) >= 900:
                     ch = guild.get_channel(int(info["channel_id"]))
                     if isinstance(ch, discord.TextChannel):
-                        live_url = f"https://www.tiktok.com/@{uname}/live"
                         rid = info.get("role_id")
                         mention = "@everyone" if rid == "everyone" else (f"<@&{rid}>" if rid else None)
-                        emb = discord.Embed(
-                            title=f"🔴 {uname} กำลังไลฟ์สดบน TikTok!",
-                            description=f"**{title}**\n\n👉 [คลิกที่นี่เพื่อเข้าดูไลฟ์สด]({live_url})",
-                            url=live_url,
-                            color=discord.Color.from_rgb(255, 0, 80),
-                            timestamp=datetime.now(timezone.utc),
-                        )
-                        if thumb:
-                            emb.set_thumbnail(url=thumb)
-                        emb.set_footer(text="TikTok Live แจ้งเตือนอัตโนมัติ")
+                        emb = build_tiktok_live_embed(uname, thumb=thumb, is_test=False)
                         try:
                             await ch.send(
                                 content=mention,
