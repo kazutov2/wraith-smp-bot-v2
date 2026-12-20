@@ -1170,18 +1170,11 @@ async def announce(
         **kwargs,
     )
 
+
 # ============================================================
 #  10) ระบบแจ้งเตือนไลฟ์ TikTok (/tiktok_add /tiktok_remove /tiktok_list /tiktok_test)
 # ============================================================
 TIKTOK_USER_RE = re.compile(r"(?:tiktok\.com/@)?([a-zA-Z0-9._]{2,24})")
-DEFAULT_LIVE_BANNER = ""  # ใส่ URL รูปแบนเนอร์สำรองได้ถ้าต้องการ (เว้นว่าง = ใช้รูปจาก TikTok)
-
-GAME_KEYWORDS = {
-    "Minecraft": ["minecraft", "smp", "hardcore", "bedwars", "skyblock", "มายคราฟ"],
-    "VALORANT": ["valorant", "วาโล", "val"],
-    "Roblox": ["roblox", "blox fruits", "โรบอกซ์"],
-    "Free Fire": ["free fire", "ff", "ฟีฟาย"],
-}
 
 
 def parse_tiktok_username(raw: str) -> Optional[str]:
@@ -1195,16 +1188,8 @@ def parse_tiktok_username(raw: str) -> Optional[str]:
     return s.lower() if re.fullmatch(r"[a-zA-Z0-9._]{2,24}", s) else None
 
 
-def guess_game_from_title(title: str) -> str:
-    low = (title or "").lower()
-    for game, keys in GAME_KEYWORDS.items():
-        if any(k in low for k in keys):
-            return game
-    return "ไม่ระบุ"
-
-
-def _sync_check_tiktok_live(username: str) -> tuple[bool, str, str]:
-    """คืนค่า (กำลังไลฟ์อยู่ไหม, หัวข้อไลฟ์, ลิงก์รูปปก)"""
+def _sync_check_tiktok_live(username: str) -> tuple[bool, str]:
+    """คืนค่า (กำลังไลฟ์อยู่ไหม, ลิงก์รูปปก/โปรไฟล์)"""
     url = f"https://www.tiktok.com/@{username}/live"
     req = urllib.request.Request(
         url,
@@ -1220,7 +1205,7 @@ def _sync_check_tiktok_live(username: str) -> tuple[bool, str, str]:
         with urllib.request.urlopen(req, timeout=12) as resp:
             html = resp.read().decode("utf-8", errors="ignore")
     except Exception:
-        return False, "", ""
+        return False, ""
 
     is_live = False
     m_status = re.search(r'"status"\s*:\s*(\d+)', html)
@@ -1231,62 +1216,28 @@ def _sync_check_tiktok_live(username: str) -> tuple[bool, str, str]:
         is_live = True
 
     if not is_live:
-        return False, "", ""
-
-    title = ""
-    m_title = re.search(r'"title"\s*:\s*"([^"\\]*(?:\\.[^"\\]*)*)"', html)
-    if m_title:
-        try:
-            decoded = json.loads(f'"{m_title.group(1)}"').strip()
-            if decoded and decoded.lower() != "live":
-                title = decoded[:200]
-        except Exception:
-            pass
+        return False, ""
 
     thumb = ""
     m_og = re.search(r'<meta[^>]+property="og:image"[^>]+content="([^"]+)"', html)
     if m_og:
         thumb = m_og.group(1).replace("&amp;", "&")
 
-    return True, title, thumb
+    return True, thumb
 
 
-class TikTokWatchView(discord.ui.View):
-    def __init__(self, live_url: str):
-        super().__init__(timeout=None)
-        self.add_item(discord.ui.Button(label="ดูไลฟ์สด", url=live_url, style=discord.ButtonStyle.link))
-
-
-def build_tiktok_live_embed(
-    username: str,
-    title: str = "",
-    thumb: str = "",
-    started_at: Optional[int] = None,
-    is_test: bool = False,
-) -> discord.Embed:
+def build_tiktok_live_embed(username: str, thumb: str = "", is_test: bool = False) -> discord.Embed:
     live_url = f"https://www.tiktok.com/@{username}/live"
-    ts = started_at or int(time.time())
-    game_guess = guess_game_from_title(title)
-
-    lines = ["เข้าไปกดติดตามและรับชมได้เลยตอนนี้"]
-    if title:
-        lines.append(f"**หัวข้อ:** {title}")
-
     emb = discord.Embed(
-        title=f"🔴 {username} กำลังไลฟ์สดอยู่นะ!",
-        description="\n".join(lines),
+        title=f"🔴 {username} กำลังไลฟ์สดบน TikTok!",
+        description=f"👉 [คลิกที่นี่เพื่อเข้าดูไลฟ์สด]({live_url})",
         url=live_url,
-        color=discord.Color.from_rgb(255, 94, 26),
-        timestamp=datetime.fromtimestamp(ts, tz=timezone.utc),
+        color=discord.Color.from_rgb(255, 0, 80),
+        timestamp=datetime.now(timezone.utc),
     )
-    emb.add_field(name="ช่อง TikTok", value=f"@{username}", inline=True)
-    emb.add_field(name="เกม (เดาจากหัวข้อ)", value=game_guess, inline=True)
-    emb.add_field(name="เริ่มไลฟ์", value=f"<t:{ts}:t> (<t:{ts}:R>)", inline=False)
-
-    banner = thumb or DEFAULT_LIVE_BANNER
-    if banner:
-        emb.set_image(url=banner)
-    emb.set_footer(text="LIVE NOTIFY • ทดสอบแจ้งเตือน" if is_test else "LIVE NOTIFY • TikTok Live")
+    if thumb:
+        emb.set_thumbnail(url=thumb)
+    emb.set_footer(text="TikTok Live ทดสอบแจ้งเตือน" if is_test else "TikTok Live แจ้งเตือนอัตโนมัติ")
     return emb
 
 
@@ -1396,13 +1347,11 @@ async def tiktok_test(interaction: discord.Interaction, channel_name: str):
     await interaction.response.defer(ephemeral=True)
     rid = info.get("role_id")
     mention = "@everyone" if rid == "everyone" else (f"<@&{rid}>" if rid else None)
-    live_url = f"https://www.tiktok.com/@{uname}/live"
-    emb = build_tiktok_live_embed(uname, title="ตัวอย่างหัวข้อไลฟ์", started_at=int(time.time()), is_test=True)
+    emb = build_tiktok_live_embed(uname, is_test=True)
     try:
         await ch.send(
             content=mention,
             embed=emb,
-            view=TikTokWatchView(live_url),
             allowed_mentions=discord.AllowedMentions(everyone=True, roles=True),
         )
     except discord.Forbidden:
@@ -1421,7 +1370,7 @@ async def tiktok_live_loop():
     if not usernames:
         return
 
-    results: dict[str, tuple[bool, str, str]] = {}
+    results: dict[str, tuple[bool, str]] = {}
     for uname in usernames:
         results[uname] = await asyncio.to_thread(_sync_check_tiktok_live, uname)
         await asyncio.sleep(1.5)
@@ -1436,7 +1385,7 @@ async def tiktok_live_loop():
         for uname, info in list(lives.items()):
             if uname not in results:
                 continue
-            is_live, title, thumb = results[uname]
+            is_live, thumb = results[uname]
             was_live = bool(info.get("is_live", False))
 
             if is_live and not was_live:
@@ -1445,20 +1394,11 @@ async def tiktok_live_loop():
                     if isinstance(ch, discord.TextChannel):
                         rid = info.get("role_id")
                         mention = "@everyone" if rid == "everyone" else (f"<@&{rid}>" if rid else None)
-                        live_url = f"https://www.tiktok.com/@{uname}/live"
-                        started_ts = int(now)
-                        emb = build_tiktok_live_embed(
-                            uname,
-                            title=title,
-                            thumb=thumb,
-                            started_at=started_ts,
-                            is_test=False,
-                        )
+                        emb = build_tiktok_live_embed(uname, thumb=thumb, is_test=False)
                         try:
                             await ch.send(
                                 content=mention,
                                 embed=emb,
-                                view=TikTokWatchView(live_url),
                                 allowed_mentions=discord.AllowedMentions(everyone=True, roles=True),
                             )
                             info["last_notified"] = now
@@ -1477,6 +1417,7 @@ async def tiktok_live_loop():
 @tiktok_live_loop.before_loop
 async def _before_tiktok_live():
     await bot.wait_until_ready()
+
 
 # ============================================================
 #  11) ตัวตรวจข้อความอัตโนมัติ (คำต้องห้าม / ลิงก์ / สแปม)
@@ -1601,6 +1542,8 @@ async def on_message(message: discord.Message):
 async def on_ready():
     print(f"✅ บอทออนไลน์แล้ว: {bot.user} (ID: {bot.user.id})")
     await bot.change_presence(activity=discord.Game(name="WRAITH SMP 🛡️"))
+    if not tiktok_live_loop.is_running():
+        tiktok_live_loop.start()
 
 
 if __name__ == "__main__":
